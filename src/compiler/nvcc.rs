@@ -988,7 +988,6 @@ where
     let is_envvar_line_re = Regex::new(r"^([_A-Z]+)=(.*)$").expect("valid regex");
 
     let mut dryrun_env_vars = Vec::<(OsString, OsString)>::new();
-    let mut dryrun_env_vars_re_map = HashMap::<String, regex::Regex>::new();
 
     let mut lines = Vec::<(usize, PathBuf, Vec<String>)>::new();
 
@@ -1010,7 +1009,6 @@ where
         let maybe_exe_and_args = fold_env_vars_or_split_into_exe_and_args(
             &is_envvar_line_re,
             &mut dryrun_env_vars,
-            &mut dryrun_env_vars_re_map,
             cwd,
             &line,
             host_compiler,
@@ -1061,41 +1059,54 @@ fn select_valid_dryrun_lines(re: &Regex, line: &str) -> Result<String> {
     }
 }
 
+/// Far above any real command line, and small enough to hold in memory.
+const MAX_EXPANDED_LINE_LEN: usize = 4 * 1024 * 1024;
+
+/// Replace each reference to one of `env_vars` in a dryrun line. This is a single
+/// pass: the values include what the caller passed in, so expanding references
+/// inside them would let a short line grow without limit.
+fn expand_env_vars(line: &str, env_vars: &[(String, String)]) -> Result<String> {
+    let re = Regex::new(if cfg!(target_os = "windows") {
+        r"%([_A-Z]+)%"
+    } else {
+        r"\$([_A-Z]+)"
+    })
+    .expect("valid regex");
+
+    let mut expanded = String::new();
+    let mut copied = 0;
+    for captures in re.captures_iter(line) {
+        let (reference, [name]) = captures.extract();
+        let Some((_, value)) = env_vars.iter().find(|(var, _)| var == name) else {
+            continue;
+        };
+        let start = captures.get_match().start();
+        expanded.push_str(&line[copied..start]);
+        expanded.push_str(value);
+        copied = start + reference.len();
+        if expanded.len() > MAX_EXPANDED_LINE_LEN {
+            break;
+        }
+    }
+    expanded.push_str(&line[copied..]);
+
+    if expanded.len() > MAX_EXPANDED_LINE_LEN {
+        bail!("nvcc dryrun line is too long after expanding its variables");
+    }
+    Ok(expanded)
+}
+
 fn fold_env_vars_or_split_into_exe_and_args(
     re: &Regex,
     env_vars: &mut Vec<(OsString, OsString)>,
-    env_var_re_map: &mut HashMap<String, regex::Regex>,
     cwd: &Path,
     line: &str,
     host_compiler: &NvccHostCompiler,
     inherited_env_vars: &[(OsString, OsString)],
 ) -> Result<Option<(PathBuf, Vec<String>)>> {
-    fn envvar_in_shell_format(var: &str) -> String {
-        if cfg!(target_os = "windows") {
-            format!("%{}%", var) // %CICC_PATH%
-        } else {
-            format!("${}", var) // $CICC_PATH
-        }
-    }
-
-    fn envvar_in_shell_format_re(var: &str) -> Regex {
-        Regex::new(
-            &(if cfg!(target_os = "windows") {
-                regex::escape(&envvar_in_shell_format(var))
-            } else {
-                regex::escape(&envvar_in_shell_format(var)) + r"[^\w]"
-            }),
-        )
-        .expect("an escaped literal is a valid regex")
-    }
-
     // Intercept the environment variable lines and add them to the env_vars list
     if let Some(var) = re.captures(line) {
         let (_, [var, val]) = var.extract();
-
-        env_var_re_map
-            .entry(var.to_owned())
-            .or_insert_with_key(|var| envvar_in_shell_format_re(var));
 
         env_vars.push((var.into(), val.into()));
 
@@ -1122,13 +1133,7 @@ fn fold_env_vars_or_split_into_exe_and_args(
 
     // Expand envvars in nvcc subcommands, i.e. "$CICC_PATH/cicc ..." or "%CICC_PATH%/cicc"
     if let Some(env_vars) = dist::osstring_tuples_to_strings(env_vars) {
-        for (var, val) in env_vars {
-            if let Some(re) = env_var_re_map.get(&var)
-                && re.is_match(&line)
-            {
-                line = line.replace(&envvar_in_shell_format(&var), &val);
-            }
-        }
+        line = expand_env_vars(&line, &env_vars)?;
     }
 
     let args = match shlex::split(&line) {
@@ -1634,6 +1639,65 @@ mod test {
             );
             assert_eq!(commands[0].2, ["-c", "kernel.cu"]);
         }
+    }
+
+    fn dryrun_args(dryrun: &str) -> Result<Vec<String>> {
+        let dir = tempfile::tempdir().unwrap();
+        fake_executable(dir.path(), "host-compiler");
+        let dryrun = format!("#$ PATH={}\n{dryrun}", dir.path().display());
+        let creator = new_creator();
+        next_command(
+            &creator,
+            Ok(MockChild::new(
+                exit_status(0),
+                dryrun.as_bytes(),
+                dryrun.as_bytes(),
+            )),
+        );
+        let mut commands = select_nvcc_subcommands(
+            &creator,
+            &dir.path().join("nvcc"),
+            dir.path(),
+            &mut vec![],
+            false,
+            &[],
+            |_| true,
+            &NvccHostCompiler::Gcc,
+            OsStr::new("kernel.o"),
+        )
+        .wait()?;
+        Ok(commands.remove(0).2)
+    }
+
+    fn reference(var: &str) -> String {
+        if cfg!(windows) {
+            format!("%{var}%")
+        } else {
+            format!("${var}")
+        }
+    }
+
+    #[test]
+    fn test_dryrun_expansion_does_not_rescan_inserted_values() {
+        let args = dryrun_args(&format!(
+            "#$ TOP={}\n#$ HERE=here\n#$ host-compiler {} {}\n",
+            reference("HERE"),
+            reference("TOP"),
+            reference("HERE"),
+        ))
+        .unwrap();
+        assert_eq!(args, [reference("HERE"), "here".to_owned()]);
+    }
+
+    #[test]
+    fn test_dryrun_expansion_is_limited() {
+        let error = dryrun_args(&format!(
+            "#$ TOP={}\n#$ host-compiler {}\n",
+            "x".repeat(100_000),
+            format!("{} ", reference("TOP")).repeat(100),
+        ))
+        .unwrap_err();
+        assert!(error.to_string().contains("too long"), "{error:#}");
     }
 
     #[test]
