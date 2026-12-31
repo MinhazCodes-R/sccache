@@ -215,26 +215,40 @@ pub struct AsyncCommand {
     share_jobserver: bool,
 }
 
-/// Whether the environment set on `cmd` hands it a jobserver opened by path
-/// (`--jobserver-auth=fifo:PATH`, as GNU make 4.4+ and Cargo pass on), which,
-/// unlike inherited pipe descriptors, any process can reopen.
-fn names_fifo_jobserver(cmd: &Command) -> bool {
+/// The variable and `--jobserver-auth=fifo:PATH` argument (as GNU make 4.4+ and
+/// Cargo pass on) that the environment set on `cmd` names a jobserver with. A
+/// path, unlike inherited pipe descriptors, can be reopened by any process.
+fn fifo_jobserver(cmd: &Command) -> Option<(&'static str, &str)> {
     // The variables `jobserver::Client::from_env` reads, in its order.
     // `CARGO_MAKEFLAGS` never reaches the server: the client drops it from the
     // environment it sends, so in practice the fifo comes through `MAKEFLAGS`.
-    ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"]
-        .iter()
+    let (var, flags) = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"]
+        .into_iter()
         .find_map(|var| {
             cmd.get_envs()
-                .find(|(key, _)| key == var)
+                .find(|(key, _)| *key == var)
                 .and_then(|(_, value)| value)
-        })
-        .and_then(OsStr::to_str)
-        .is_some_and(|flags| {
-            flags
-                .split_ascii_whitespace()
-                .any(|arg| arg.starts_with("--jobserver-auth=fifo:"))
-        })
+                .map(|value| (var, value))
+        })?;
+    // As in make, the last one counts.
+    let auth = flags
+        .to_str()?
+        .split_ascii_whitespace()
+        .rfind(|arg| arg.starts_with("--jobserver-auth="))?;
+    auth.starts_with("--jobserver-auth=fifo:")
+        .then_some((var, auth))
+}
+
+/// Whether this process can open the fifo `auth` names. It may not: a server
+/// can have another `/tmp` or user than the build, or the value can be stale.
+fn can_open_fifo(auth: &str) -> bool {
+    let path = auth.trim_start_matches("--jobserver-auth=fifo:");
+    // Read and write, so that opening does not wait for the other end.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .is_ok()
 }
 
 impl AsyncCommand {
@@ -321,7 +335,23 @@ impl RunCommand for AsyncCommand {
         // sccache, so it stays within that build's (or a system-wide) limit
         // instead of getting our private pool.
         let mut shared = false;
-        if !(self.share_jobserver && names_fifo_jobserver(&inner)) {
+        let fifo = self
+            .share_jobserver
+            .then(|| fifo_jobserver(&inner))
+            .flatten()
+            .filter(|(_, auth)| can_open_fifo(auth))
+            .map(|(var, auth)| (var, auth.to_owned()));
+        if let Some((var, auth)) = fifo {
+            // A server passes on that argument alone, as rustc's warnings can
+            // quote the variable and are cached for other builds. When the
+            // jobserver is our own build's, so is the whole value.
+            if !self.jobserver.is_fifo() {
+                inner.env_remove("MAKEFLAGS");
+                inner.env_remove("MFLAGS");
+                inner.env_remove("CARGO_MAKEFLAGS");
+                inner.env(var, auth);
+            }
+        } else {
             inner.env_remove("MAKEFLAGS");
             inner.env_remove("MFLAGS");
             inner.env_remove("CARGO_MAKEFLAGS");
@@ -912,10 +942,25 @@ mod test {
         (cargo_makeflags.to_owned(), makeflags.to_owned())
     }
 
+    #[cfg(unix)]
+    fn mkfifo(dir: &std::path::Path) -> String {
+        let path = dir.join("fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        format!("--jobserver-auth=fifo:{}", path.display())
+    }
+
     #[test]
     #[cfg(unix)]
     fn share_jobserver_keeps_a_fifo_jobserver() {
-        let flags = "-j8 --jobserver-auth=fifo:/tmp/GMfifo1234";
+        let dir = tempfile::tempdir().unwrap();
+        let auth = mkfifo(dir.path());
+        let flags = auth.as_str();
         // The client strips `CARGO_MAKEFLAGS`, so the fifo normally arrives
         // through `MAKEFLAGS`; both are honoured.
         assert_eq!(
@@ -950,6 +995,34 @@ mod test {
         }
     }
 
+    /// rustc quotes the whole variable when it can't open the fifo, and that
+    /// warning is cached and shown to other builds.
+    #[test]
+    #[cfg(unix)]
+    fn share_jobserver_passes_on_only_the_fifo_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = mkfifo(dir.path());
+        let flags = format!("-j8 {auth} -- SECRET=1");
+        assert_eq!(
+            child_makeflags_given("MAKEFLAGS", &flags, true),
+            (String::new(), auth)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn share_jobserver_replaces_a_fifo_it_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = format!(
+            "-j8 --jobserver-auth=fifo:{} -- SECRET=1",
+            dir.path().join("gone").display()
+        );
+        let (cargo_makeflags, makeflags) = child_makeflags_given("MAKEFLAGS", &flags, true);
+        assert_eq!(makeflags, "");
+        assert!(cargo_makeflags.contains("--jobserver-auth="));
+        assert!(!cargo_makeflags.contains("gone"), "{cargo_makeflags}");
+    }
+
     #[test]
     fn fifo_jobserver_detection() {
         let names = |vars: &[(&str, &str)]| {
@@ -958,7 +1031,7 @@ mod test {
             for (key, value) in vars {
                 cmd.env(key, value);
             }
-            names_fifo_jobserver(&cmd)
+            fifo_jobserver(&cmd).is_some()
         };
         assert!(names(&[(
             "CARGO_MAKEFLAGS",

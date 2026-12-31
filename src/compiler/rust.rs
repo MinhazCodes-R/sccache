@@ -2752,6 +2752,8 @@ impl<T: CommandCreatorSync> Compilation<T> for RustCompilation {
 
             // Convert the paths of some important environment variables
             let mut env_vars = dist::osstring_tuples_to_strings(env_vars)?;
+            // The build server can't join this build's jobserver.
+            env_vars.retain(|(k, _)| !DEP_INFO_KEY_IGNORED_ENV.contains(&k.as_str()));
             let mut changed_out_dir: Option<PathBuf> = None;
             for (k, v) in env_vars.iter_mut() {
                 match k.as_str() {
@@ -6358,6 +6360,38 @@ foo.rs:
         // The same arguments without the one that cannot be written do get a response file.
         let (_, file) = arguments_for_spawn(rustc, &long, Some(32_000)).unwrap();
         assert!(file.is_some());
+    }
+
+    #[cfg(feature = "dist-client")]
+    #[test]
+    fn test_dist_command_leaves_out_the_jobserver_variables() {
+        let f = TestFixture::new();
+        let args = ovec![
+            "--emit",
+            "link",
+            "foo.rs",
+            "--out-dir",
+            "out",
+            "--crate-name",
+            "foo",
+            "--crate-type",
+            "lib"
+        ];
+        let env_vars = [("MAKEFLAGS".into(), "-j8 -- SECRET=1".into())];
+        let result = hash_result_with(
+            &f,
+            &args,
+            &env_vars,
+            &[],
+            nothing,
+            MockStorage::new(None, false),
+        );
+        let (_, dist_command, _) = result
+            .compilation
+            .generate_compile_commands(&mut dist::PathTransformer::new(), false)
+            .unwrap();
+        let sent = dist_command.expect("can be distributed").env_vars;
+        assert!(sent.iter().all(|(k, _)| k != "MAKEFLAGS"), "{sent:?}");
     }
 
     /// A crate with a thousand features compiles through a response file that is deleted
