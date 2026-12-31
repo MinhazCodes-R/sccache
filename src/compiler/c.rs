@@ -703,6 +703,9 @@ where
         // use in creating a hash key
         let mut common_and_arch_args = self.parsed_args.common_args.clone();
         common_and_arch_args.extend(self.parsed_args.arch_args.clone());
+        common_and_arch_args.extend(super::gcc::options_passed_to_preprocessor(
+            &self.parsed_args.preprocessor_args,
+        ));
 
         let key = HashKeyParams::new(
             &self.executable_digest,

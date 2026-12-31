@@ -3040,6 +3040,67 @@ LLVM version: 6.0",
 
     #[test_case(true ; "with preprocessor cache")]
     #[test_case(false ; "without preprocessor cache")]
+    fn test_options_passed_through_preprocessor_affect_hash(preprocessor_cache_mode: bool) {
+        let f = TestFixture::new();
+        let clang = f.mk_bin("clang").unwrap();
+        let runtime = single_threaded_runtime();
+        let pool = runtime.handle();
+        let cwd = f.tempdir.path();
+        std::fs::write(f.tempdir.path().join("foo.c"), "whatever").unwrap();
+
+        let key = |extra: &[&str]| {
+            let creator = new_creator();
+            next_command(
+                &creator,
+                Ok(MockChild::new(
+                    exit_status(0),
+                    "compiler_id=clang\ncompiler_version=\"16.0.0\"",
+                    "",
+                )),
+            );
+            let c = detect_compiler(creator.clone(), &clang, cwd, &[], &[], pool, None)
+                .wait()
+                .unwrap()
+                .0;
+            next_command(
+                &creator,
+                Ok(MockChild::new(exit_status(0), "preprocessor output", "")),
+            );
+            let mut arguments = ovec!["-c", "foo.c", "-o", "foo.o"];
+            arguments.extend(extra.iter().map(OsString::from));
+            let mut hasher = match c.parse_arguments(&arguments, ".".as_ref(), &[]) {
+                CompilerArguments::Ok(h) => h,
+                o => panic!("Bad result from parse_arguments: {:?}", o),
+            };
+            hasher
+                .generate_hash_key(
+                    &creator,
+                    cwd.to_path_buf(),
+                    vec![],
+                    false,
+                    pool,
+                    false,
+                    Arc::new(MockStorage::new(None, preprocessor_cache_mode)),
+                    CacheControl::Default,
+                )
+                .wait()
+                .unwrap()
+                .key
+        };
+
+        let plain = key(&[]);
+        assert_ne!(plain, key(&["-Wp,-funsigned-char"]));
+        assert_ne!(plain, key(&["-Xpreprocessor", "-fopenmp"]));
+        // Where the dependency file goes does not change the object.
+        assert_eq!(plain, key(&["-Wp,-MMD,foo.d"]));
+        assert_eq!(
+            plain,
+            key(&["-Xpreprocessor", "-MF", "-Xpreprocessor", "foo.d"])
+        );
+    }
+
+    #[test_case(true ; "with preprocessor cache")]
+    #[test_case(false ; "without preprocessor cache")]
     fn test_multiarch_hash_covers_every_arch(preprocessor_cache_mode: bool) {
         let f = TestFixture::new();
         let clang = f.mk_bin("clang").unwrap();

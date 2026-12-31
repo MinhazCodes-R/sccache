@@ -1143,6 +1143,23 @@ fn without_output_files(args: &[OsString]) -> Vec<OsString> {
     kept
 }
 
+/// The `-Wp,` and `-Xpreprocessor` options. The driver applies them to the
+/// compile too, where they can change the object but not the `-E` output.
+/// Dependency file options are left out, as their paths differ between builds.
+pub fn options_passed_to_preprocessor(args: &[OsString]) -> Vec<OsString> {
+    let mut args = without_output_files(args).into_iter();
+    let mut options = vec![];
+    while let Some(arg) = args.next() {
+        if arg == "-Xpreprocessor" {
+            options.push(arg);
+            options.extend(args.next());
+        } else if arg.to_string_lossy().starts_with("-Wp,") {
+            options.push(arg);
+        }
+    }
+    options
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_compile_commands<F>(
     path_transformer: &mut dist::PathTransformer,
