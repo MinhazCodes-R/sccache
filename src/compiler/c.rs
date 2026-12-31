@@ -955,7 +955,7 @@ fn process_preprocessor_line(
     included_files: &mut HashMap<PathBuf, String>,
     config: PreprocessorCacheModeConfig,
     time_of_compilation: std::time::SystemTime,
-    bytes: &mut [u8],
+    bytes: &[u8],
     mut start: usize,
     mut hash_start: usize,
     digest: &mut Digest,
@@ -979,9 +979,11 @@ fn process_preprocessor_line(
         } else if slice.starts_with(HASH_32_COMMAND_LINE_2_NEWLINE) {
             // Bogus wrong line with #32, instead of regular #1:
             // Replace the line number with the usual one.
+            // Only the digest gets the replacement: `bytes` is hashed for the
+            // cache key and compiled by dist, and this may not be a marker.
             digest.update(&bytes[hash_start..start]);
-            start += 1;
-            bytes[start..=start + 2].copy_from_slice(b"# 1");
+            digest.update(b"# 1");
+            start += 4;
             hash_start = start;
             slice = &bytes[start..];
         }
@@ -2503,6 +2505,26 @@ int value;
         assert!(include_files.contains_key(&header), "{include_files:?}");
     }
 
+    #[test]
+    fn test_process_preprocessed_file_gcc6_line_marker_is_not_rewritten() {
+        // The buffer is hashed for the cache key and compiled by dist, so the
+        // workaround must not touch it: this line may sit in a raw string.
+        let input = b"const char *s = R\"(\n# 32 \"<command-line>\" 2\n)\";\n";
+        let mut bytes = input.to_vec();
+        let success = process_preprocessed_file(
+            Path::new("tests/test.c"),
+            Path::new(""),
+            &mut bytes,
+            &mut HashMap::new(),
+            PreprocessorCacheModeConfig::default(),
+            std::time::SystemTime::now(),
+            PanicFs,
+        )
+        .unwrap();
+        assert!(success);
+        assert_eq!(bytes.as_slice(), input.as_slice());
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_process_preprocessed_file_repeated_escaped_header() {
@@ -2671,7 +2693,7 @@ int bar;
             ..Default::default()
         };
 
-        let mut bytes = line.to_vec();
+        let bytes = line.to_vec();
         let total_len = bytes.len();
         process_preprocessor_line(
             input_file,
@@ -2679,7 +2701,7 @@ int bar;
             include_files,
             config,
             std::time::SystemTime::now(),
-            &mut bytes,
+            &bytes,
             0,
             0,
             &mut Digest::new(),
