@@ -326,6 +326,26 @@ fn same_file(cwd: &Path, a: &Path, b: &Path) -> bool {
     a == b || resolve_path(&cwd.join(a), 0) == resolve_path(&cwd.join(b), 0)
 }
 
+/// Where `-ftime-trace` makes clang write its trace, if it is among `args`.
+fn time_trace_path(cwd: &Path, args: &[OsString], object: &Path) -> Option<PathBuf> {
+    let value =
+        args.iter()
+            .rev()
+            .find_map(|arg| match arg.to_str()?.strip_prefix("-ftime-trace")? {
+                "" => Some(None),
+                rest => rest.strip_prefix('=').map(Some),
+            })?;
+    let trace = match value {
+        // A directory gets a file named after the object.
+        Some(dir) if cwd.join(dir).is_dir() => Path::new(dir)
+            .join(object.file_name()?)
+            .with_extension("json"),
+        Some(file) => file.into(),
+        None => object.with_extension("json"),
+    };
+    Some(trace)
+}
+
 /// Parse `arguments`, determining whether it is supported.
 ///
 /// If any of the entries in `arguments` result in a compilation that
@@ -878,6 +898,16 @@ where
         }
     }
 
+    // clang writes the trace after the object, so a trace that lands on an output
+    // would be cached in its place.
+    if let Some(trace) = time_trace_path(cwd, &common_args, &outputs["obj"].path)
+        && outputs
+            .values()
+            .any(|output| same_file(cwd, &trace, &output.path))
+    {
+        cannot_cache!("-ftime-trace writes over an output");
+    }
+
     CompilerArguments::Ok(ParsedArguments {
         input: input.into(),
         double_dash_input,
@@ -988,13 +1018,20 @@ fn preprocess_cmd<F, T>(
 
     // With `--offload-compress`, clang compresses the offload bundle that a HIP
     // or CUDA `-E` writes, so the preprocessor output becomes binary data that
-    // sccache can't scan for includes (#2762). The flag only changes the
-    // compiled output, so it stays in the hash and the compile command.
-    let common_args: Vec<&OsString> = parsed_args
-        .common_args
-        .iter()
-        .filter(|arg| *arg != "--offload-compress")
-        .collect();
+    // sccache can't scan for includes (#2762). With `-ftime-trace`, `-E` writes
+    // a trace too: `-.json`, or over the compile's. Both flags stay in the hash
+    // and the compile command.
+    let is_time_trace = |arg: &OsString| arg.to_string_lossy().starts_with("-ftime-trace");
+    let mut common_args: Vec<&OsString> = vec![];
+    let mut args = parsed_args.common_args.iter().peekable();
+    while let Some(arg) = args.next() {
+        if arg == "-Xclang" && args.next_if(|next| is_time_trace(next)).is_some() {
+            continue;
+        }
+        if arg != "--offload-compress" && !is_time_trace(arg) {
+            common_args.push(arg);
+        }
+    }
     cmd.args(&parsed_args.preprocessor_args)
         .args(&parsed_args.dependency_args)
         .args(&common_args)
@@ -2695,6 +2732,44 @@ mod test {
         );
         assert!(cmd.args.contains(&"--offload-arch=gfx1100".into()));
         assert!(!cmd.args.contains(&"--offload-compress".into()));
+    }
+
+    #[test]
+    fn test_preprocess_drops_time_trace() {
+        let args = stringvec![
+            "-ftime-trace=trace.json",
+            "-Xclang",
+            "-ftime-trace=other.json",
+            "-Xclang",
+            "-gcodeview",
+            "-c",
+            "foo.c",
+            "-o",
+            "foo.o"
+        ];
+        let parsed_args = match parse_arguments_clang(args, false) {
+            CompilerArguments::Ok(args) => args,
+            o => panic!("Got unexpected parse result: {:?}", o),
+        };
+        let mut cmd = MockCommand::default();
+        preprocess_cmd(
+            &mut cmd,
+            &parsed_args,
+            &parsed_args.arch_args,
+            Path::new("/build"),
+            false,
+            CCompilerKind::Clang,
+            false,
+            vec![],
+            language_to_gcc_arg,
+        );
+        assert!(
+            !cmd.args
+                .iter()
+                .any(|arg| arg.to_string_lossy().starts_with("-ftime-trace"))
+        );
+        // The -Xclang that introduced the flag goes with it, the other stays.
+        assert_eq!(cmd.args.iter().filter(|arg| *arg == "-Xclang").count(), 1);
     }
 
     #[test]

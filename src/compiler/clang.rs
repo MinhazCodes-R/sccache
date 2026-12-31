@@ -931,6 +931,43 @@ mod test {
     }
 
     #[test]
+    fn test_parse_arguments_time_trace_over_an_output() {
+        for flags in [
+            &["-ftime-trace=foo.o"][..],
+            &["-ftime-trace=./foo.o"],
+            &["-Xclang", "-ftime-trace=foo.o"],
+        ] {
+            let mut args = stringvec!["-c", "foo.c", "-o", "foo.o"];
+            args.extend(flags.iter().map(|flag| flag.to_string()));
+            assert!(
+                matches!(parse_arguments_(args), CompilerArguments::CannotCache(..)),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_parse_arguments_time_trace_linked_to_the_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        // The default trace name is the object's with a .json extension.
+        std::os::unix::fs::symlink("foo.o", path("foo.json")).unwrap();
+        std::fs::create_dir(path("traces")).unwrap();
+        std::os::unix::fs::symlink("../foo.o", path("traces/foo.json")).unwrap();
+        for flag in [
+            "-ftime-trace".to_owned(),
+            format!("-ftime-trace={}", path("traces")),
+        ] {
+            let args = stringvec!["-c", "foo.c", "-o", path("foo.o"), flag];
+            assert!(
+                matches!(parse_arguments_(args), CompilerArguments::CannotCache(..)),
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
     fn test_parse_arguments_integrated_as() {
         assert!(!parses!("-c", "foo.c", "-o", "foo.o").uses_external_assembler);
         for flag in ["-fno-integrated-as", "-no-integrated-as"] {
